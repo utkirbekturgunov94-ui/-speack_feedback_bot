@@ -1,4 +1,4 @@
-[12/22/2026 11:39 PM] O'tkirbek Turgunov: import os
+import os
 import json
 import sqlite3
 import re
@@ -90,7 +90,7 @@ Return ONLY valid JSON (no markdown) in this exact format:
   "criteria": {
     "fluency_coherence": {"band": 6.5, "comment": "..."},
     "lexical_resource": {"band": 6.0, "comment": "..."},
-[12/22/2026 11:39 PM] O'tkirbek Turgunov: "grammatical_range_accuracy": {"band": 6.5, "comment": "..."},
+ "grammatical_range_accuracy": {"band": 6.5, "comment": "..."},
     "pronunciation": {"band": 6.5, "comment": "..."}
   },
   "feedback": "Umumiy xulosa o'zbek tilida",
@@ -184,7 +184,7 @@ NAME, MOCK_SELECT, ANSWERING, ADD_MOCK_TITLE, ADD_MOCK_QUESTIONS = range(5)
 
 def is_admin(uid):
     return uid in ADMIN_IDS
-[12/22/2026 11:39 PM] O'tkirbek Turgunov: # ============ O'QUVCHI OQIMI ============
+# ============ O'QUVCHI OQIMI ============
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type in ("group", "supergroup"):
         await update.message.reply_text("Har bir o'quvchi menga shaxsiy xabar yozib /start bossin.")
@@ -263,7 +263,7 @@ async def receive_voice(update, context):
              transcript, result.get("band", 0),
              json.dumps(result.get("criteria", {}), ensure_ascii=False),
              result.get("feedback", ""),
-[12/22/2026 11:39 PM] O'tkirbek Turgunov: json.dumps(result.get("improvements", []), ensure_ascii=False),
+ json.dumps(result.get("improvements", []), ensure_ascii=False),
              os.path.basename(audio_path), datetime.now().isoformat()))
     await send_to_admins(context, student_name, mock_id, idx, question, transcript, result, audio_path)
     idx += 1
@@ -344,7 +344,7 @@ async def admin_results(update, context):
     with db() as conn:
         rows = conn.execute("""
             SELECT student_name, mock_id, COUNT(*) as cnt, AVG(band) as avg_band
-[12/22/2026 11:39 PM] O'tkirbek Turgunov: FROM submissions GROUP BY student_name, mock_id
+ FROM submissions GROUP BY student_name, mock_id
             ORDER BY MAX(created_at) DESC LIMIT 30""").fetchall()
     if not rows:
         await update.message.reply_text("Natijalar yo'q."); return
