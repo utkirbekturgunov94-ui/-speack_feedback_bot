@@ -26,7 +26,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_CHAT_ID = int(os.environ["ADMIN_CHAT_ID"])
+ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "0"))
 STORAGE_CHANNEL_ID = int(os.environ["STORAGE_CHANNEL_ID"])
 VOICE_NAME = os.environ.get("TTS_VOICE", "en-GB-SoniaNeural")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
