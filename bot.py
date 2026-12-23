@@ -222,18 +222,36 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("➕ Yangi test (rasm)", callback_data="adm:new_test")],
         [InlineKeyboardButton("🖼 Testga rasm biriktirish", callback_data="adm:attach_img")],
         [InlineKeyboardButton("📋 Testlar ro‘yxati", callback_data="adm:list_tests")],
+        [InlineKeyboardButton("ℹ️ Mening ID", callback_data="adm:my_id")],
     ])
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id if update.effective_user else 0
     if is_admin(update):
         await update.message.reply_text(
-            f"Admin panel (ID: {update.effective_user.id}). Tugmani tanlang:",
+            f"Admin panel (ID: {uid}). Tugmani tanlang:",
             reply_markup=admin_panel_keyboard(),
         )
         return
     await update.message.reply_text(
-        "Bo‘limni tanlang:\n• /tests — Speaking (8 ta savol)\n• /essay — Writing/Essay (rasm)"
+        f"Bo‘limni tanlang (sizning ID: {uid}):\n"
+        "• /tests — Speaking (8 ta savol)\n"
+        "• /essay — Writing/Essay (rasm)\n"
+        "• /admin — Admin panel (agar ADMIN_CHAT_ID sizniki bo‘lsa)"
+    )
+
+
+async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id if update.effective_user else 0
+    if is_admin(update):
+        await update.message.reply_text(
+            f"Admin panel (ID: {uid}). Tugmani tanlang:",
+            reply_markup=admin_panel_keyboard(),
+        )
+        return
+    await update.message.reply_text(
+        f"⛔ Siz admin emassiz.\nSizning ID: {uid}\nRender ADMIN_CHAT_ID: {ADMIN_CHAT_ID}"
     )
 
 
@@ -270,377 +288,4 @@ async def advance_question_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     sess = DB["sessions"].get(sid)
     if not sess or sess["status"] != "running" or sess["current_q"] != q_num:
         return
-    items = DB["tests"][sess["test_id"]]
-    if q_num < len(items):
-        await send_question(context, sid, q_num + 1)
-    else:
-        await finish_session(context, sid)
-
-
-async def finish_session(context: ContextTypes.DEFAULT_TYPE, sid: str) -> None:
-    sess = DB["sessions"].get(sid)
-    if not sess:
-        return
-    cancel_session_jobs(context, sid)
-    sess["status"] = "finished"
-    try:
-        await sync_db_to_channel(context.bot)
-    except Exception:
-        pass
-    await context.bot.send_message(sess["student_id"], "Speaking test yakunlandi! Javoblaringiz ustozga yuborildi.")
-    if ADMIN_CHAT_ID:
-        await context.bot.send_message(
-            ADMIN_CHAT_ID,
-            f"Sessiya #{sid} ({sess['student_name']}, {sess['test_id']}) tugadi. Javoblar: {len(sess['answers'])}/8.",
-        )
-
-
-async def send_question(context: ContextTypes.DEFAULT_TYPE, sid: str, q_num: int) -> None:
-    sess = DB["sessions"][sid]
-    test_id = sess["test_id"]
-    items = DB["tests"][test_id]
-    item = items[q_num - 1]
-    sess["current_q"] = q_num
-
-    # Part 1.2 (Q4-Q6), Part 2 (Q7), Part 3 (Q8) da test rasmi ko'rinadi
-    img_id = DB["test_images"].get(test_id)
-    if img_id and q_num in (4, 7, 8):
-        try:
-            await context.bot.send_photo(
-                chat_id=sess["student_id"],
-                photo=img_id,
-                caption=f"{test_id} — {item['part']} (Savol {q_num}/8)",
-            )
-        except Exception as exc:
-            logger.warning("Photo send failed: %s", exc)
-
-    caption = (
-        f"{test_id} — Q{q_num}/8 ({item['part']})\n"
-        f"Savol: {item['title']}\n"
-        f"Javob vaqti: {item['speak_sec']}s"
-        + (f" | Tayyorgarlik: {item['prep_sec']}s" if item["prep_sec"] else "")
-    )
-    try:
-        await send_question_voice(context.bot, sess["student_id"], test_id, item, caption)
-    except Exception as exc:
-        logger.warning("Voice fallback Q%s: %s", q_num, exc)
-        await context.bot.send_message(
-            sess["student_id"],
-            f"{caption}\n\nAudio vaqtincha yuborilmadi ({type(exc).__name__}). Matnni o‘qib javob bering.",
-        )
-
-    if item["prep_sec"] > 0:
-        context.job_queue.run_once(prep_finished_job, when=item["prep_sec"], data={"sid": sid, "q_num": q_num})
-    else:
-        context.job_queue.run_once(advance_question_job, when=item["speak_sec"], data={"sid": sid, "q_num": q_num})
-
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("Keyingi savol" if q_num < len(items) else "Testni yakunlash", callback_data=f"next:{sid}:{q_num}")]
-    ])
-    await context.bot.send_message(
-        sess["student_id"],
-        f"Savol {q_num}/8 faol. Ovozli javob yuboring yoki tugmani bosing:",
-        reply_markup=keyboard,
-    )
-
-
-async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
-    data = query.data or ""
-
-    if data == "adm:new_test":
-        context.user_data["admin_mode"] = "new_test"
-        context.user_data.pop("attach_test_id", None)
-        await query.message.reply_text("Yangi test rasmini yuboring va caption’ga nom yozing (masalan: TEST 21).")
-        return
-
-    if data == "adm:attach_img":
-        rows = [
-            [InlineKeyboardButton(f"🖼 {tid}", callback_data=f"pick_img:{tid}")]
-            for tid in sorted(DB["tests"].keys())
-        ]
-        await query.message.reply_text("Qaysi testga rasm biriktirasiz?", reply_markup=InlineKeyboardMarkup(rows))
-        return
-
-    if data.startswith("pick_img:"):
-        tid = data.split(":", 1)[1]
-        context.user_data["admin_mode"] = "attach_img"
-        context.user_data["attach_test_id"] = tid
-        await query.message.reply_text(f"{tid} uchun rasm yuboring (Part 1.2, Part 2, Part 3 da ko‘rinadi).")
-        return
-
-    if data == "adm:list_tests":
-        lines = [
-            f"• {tid} ({'rasm bor' if tid in DB['test_images'] else 'rasm yo‘q'})"
-            for tid in sorted(DB["tests"].keys())
-        ]
-        await query.message.reply_text("\n".join(lines) or "Testlar yo‘q")
-        return
-
-    if data.startswith("fb_sp:"):
-        _, sid, q_str = data.split(":", 2)
-        context.user_data["pending_fb"] = ("speaking", sid, int(q_str))
-        await query.message.reply_text(
-            f"#{sid} Q{q_str}/8 uchun feedback yozing:",
-            reply_markup=ForceReply(selective=True),
-        )
-        return
-
-    if data.startswith("fb_es:"):
-        _, eid = data.split(":", 1)
-        context.user_data["pending_fb"] = ("essay", eid, 0)
-        await query.message.reply_text(
-            f"Essay #{eid} uchun baho va feedback yozing:",
-            reply_markup=ForceReply(selective=True),
-        )
-        return
-
-    if data.startswith("start:"):
-        test_id = data.split(":", 1)[1]
-        if test_id not in DB["tests"]:
-            await query.message.reply_text("Test topilmadi.")
-            return
-        old_sid = context.user_data.get("active_session")
-        if old_sid:
-            cancel_session_jobs(context, old_sid)
-        user = update.effective_user
-        sid = uuid.uuid4().hex[:6].upper()
-        DB["sessions"][sid] = {
-            "student_id": user.id,
-            "student_name": user.full_name or user.username or str(user.id),
-            "test_id": test_id,
-            "status": "running",
-            "current_q": 1,
-            "answers": {},
-            "feedbacks": {},
-        }
-        context.user_data["active_session"] = sid
-        await query.message.reply_text(f"{test_id} boshlandi (#{sid}). Savollar yuborilyapti...")
-        try:
-            await send_question(context, sid, 1)
-        except Exception as exc:
-            await query.message.reply_text(f"Xato: {type(exc).__name__}: {exc}")
-        return
-
-    if data.startswith("next:"):
-        _, sid, q_str = data.split(":", 2)
-        q_num = int(q_str)
-        sess = DB["sessions"].get(sid)
-        if not sess or sess["student_id"] != update.effective_user.id:
-            await query.message.reply_text("Bu tugma sizning sessiyangizga tegishli emas.")
-            return
-        if sess["status"] != "running" or sess["current_q"] != q_num:
-            await query.message.reply_text("Bu savol allaqachon o‘tib ketgan.")
-            return
-        cancel_session_jobs(context, sid)
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        items = DB["tests"][sess["test_id"]]
-        if q_num < len(items):
-            await send_question(context, sid, q_num + 1)
-        else:
-            await finish_session(context, sid)
-
-
-async def admin_photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    tg_obj = update.message.photo[-1] if update.message.photo else update.message.document
-    if not tg_obj:
-        return
-    photo_file_id = update.message.photo[-1].file_id if update.message.photo else None
-    raw = bytes(await (await tg_obj.get_file()).download_as_bytearray())
-
-    if not photo_file_id and STORAGE_CHANNEL_ID:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            p = Path(tmpdir) / "test.jpg"
-            p.write_bytes(raw)
-            with open(p, "rb") as f:
-                sent = await context.bot.send_photo(chat_id=STORAGE_CHANNEL_ID, photo=f, disable_notification=True)
-                photo_file_id = sent.photo[-1].file_id
-
-    mode = context.user_data.get("admin_mode")
-    if mode == "attach_img" and context.user_data.get("attach_test_id"):
-        tid = context.user_data.pop("attach_test_id")
-        context.user_data.pop("admin_mode", None)
-        if photo_file_id:
-            DB["test_images"][tid] = photo_file_id
-            try:
-                await sync_db_to_channel(context.bot)
-            except Exception:
-                pass
-        await update.message.reply_text(f"✅ {tid} ga rasm biriktirildi (Part 1.2, Part 2, Part 3 da chiqadi).")
-        return
-
-    caption = (update.message.caption or "").strip()
-    if not caption:
-        await update.message.reply_text("Caption’ga test nomini yozing (masalan: TEST 21) yoki tugmadan test tanlang.")
-        return
-
-    test_id = normalize_test_id(caption)
-    await update.message.reply_text(f"⏳ {test_id} o‘qilyapti...")
-    questions = await extract_8_questions(raw)
-    if photo_file_id:
-        DB["test_images"][test_id] = photo_file_id
-
-    items = []
-    for i in range(8):
-        part, prep, speak = DEFAULT_SPECS[i]
-        title = questions[i] if i < len(questions) else f"Question {i + 1}"
-        items.append({"q_num": i + 1, "part": part, "title": title, "prep_sec": prep, "speak_sec": speak})
-
-    DB["tests"][test_id] = items
-    context.user_data.pop("admin_mode", None)
-    try:
-        await sync_db_to_channel(context.bot)
-    except Exception:
-        pass
-    preview = "\n".join(f"{x['q_num']}. {x['title']} ({x['speak_sec']}s)" for x in items)
-    await update.message.reply_text(f"✅ {test_id} saqlandi.\n\n{preview}", reply_markup=admin_panel_keyboard())
-
-
-async def student_photo_essay_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not ADMIN_CHAT_ID:
-        return
-    user = update.effective_user
-    tg_obj = update.message.photo[-1] if update.message.photo else update.message.document
-    if not tg_obj:
-        return
-    topic = (update.message.caption or "Writing / Essay").strip()
-    eid = uuid.uuid4().hex[:6].upper()
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✍️ Baho / Feedback", callback_data=f"fb_es:{eid}")]])
-    admin_msg = await context.bot.send_photo(
-        chat_id=ADMIN_CHAT_ID,
-        photo=tg_obj.file_id,
-        caption=f"✍️ ESSAY #{eid} | {user.full_name or user.id}\nMavzu: {topic}",
-        reply_markup=kb,
-    )
-    DB["essays"][eid] = {"student_id": user.id, "topic": topic, "admin_msg_id": admin_msg.message_id, "feedback": None}
-    REPLY_MAP[admin_msg.message_id] = ("essay", eid, 0)
-    try:
-        await sync_db_to_channel(context.bot)
-    except Exception:
-        pass
-    await update.message.reply_text(f"Insho (#{eid}) qabul qilindi.")
-
-
-async def handle_student_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    sid = context.user_data.get("active_session")
-    sess = DB["sessions"].get(sid) if sid else None
-    if not sess or sess["status"] != "running":
-        await update.message.reply_text("Avval /tests orqali testni tanlang.")
-        return
-    if not ADMIN_CHAT_ID:
-        await update.message.reply_text("Admin ID sozlanmagan.")
-        return
-
-    q_num = sess["current_q"]
-    item = DB["tests"][sess["test_id"]][q_num - 1]
-    voice_id = update.message.voice.file_id
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✍️ Feedback yuborish", callback_data=f"fb_sp:{sid}:{q_num}")]])
-
-    try:
-        admin_msg = await context.bot.send_voice(
-            chat_id=ADMIN_CHAT_ID,
-            voice=voice_id,
-            caption=(
-                f"🎙 #{sid} | {sess['student_name']} | {sess['test_id']} Q{q_num}/8 ({item['part']})\n"
-                f"Savol: {item['title']}"
-            ),
-            reply_markup=kb,
-        )
-    except Exception as exc:
-        admin_msg = await context.bot.send_message(
-            chat_id=ADMIN_CHAT_ID,
-            text=(
-                f"⚠️ Audio yuborilmadi ({type(exc).__name__})\n"
-                f"#{sid} | {sess['student_name']} | {sess['test_id']} Q{q_num}/8\n"
-                f"Savol: {item['title']}"
-            ),
-            reply_markup=kb,
-        )
-
-    sess["answers"][str(q_num)] = {"voice_file_id": voice_id, "admin_msg_id": admin_msg.message_id}
-    REPLY_MAP[admin_msg.message_id] = ("speaking", sid, q_num)
-    try:
-        await sync_db_to_channel(context.bot)
-    except Exception:
-        pass
-    await update.message.reply_text(f"Q{q_num}/8 javob qabul qilindi.")
-
-
-async def deliver_feedback(context: ContextTypes.DEFAULT_TYPE, kind: str, ref_id: str, q_num: int, text: str, admin_reply_to) -> None:
-    if kind == "essay":
-        essay = DB["essays"].get(ref_id)
-        if not essay:
-            return
-        essay["feedback"] = text
-        try:
-            await sync_db_to_channel(context.bot)
-        except Exception:
-            pass
-        await context.bot.send_message(essay["student_id"], f"📝 Essay #{ref_id} baho va tahlili:\n\n{text}")
-        await admin_reply_to.reply_text(f"✅ Essay #{ref_id} yuborildi.")
-        return
-
-    sess = DB["sessions"].get(ref_id)
-    if not sess:
-        return
-    item = DB["tests"][sess["test_id"]][q_num - 1]
-    sess["feedbacks"][str(q_num)] = text
-    try:
-        await sync_db_to_channel(context.bot)
-    except Exception:
-        pass
-    await context.bot.send_message(
-        sess["student_id"],
-        f"📝 {sess['test_id']} Q{q_num}/8 ({item['part']}) tahlili:\nSavol: {item['title']}\n\n{text}",
-    )
-    await admin_reply_to.reply_text(f"✅ Yuborildi (#{ref_id}, Q{q_num}/8).")
-
-
-async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update):
-        return
-    text = (update.message.text or "").strip()
-    if not text:
-        return
-
-    pending = context.user_data.pop("pending_fb", None)
-    if pending:
-        kind, ref_id, q_num = pending
-        await deliver_feedback(context, kind, ref_id, q_num, text, update.message)
-        return
-
-    if update.message.reply_to_message:
-        target = REPLY_MAP.get(update.message.reply_to_message.message_id)
-        if target:
-            kind, ref_id, q_num = target
-            await deliver_feedback(context, kind, ref_id, q_num, text, update.message)
-
-
-async def post_init(app: Application) -> None:
-    await restore_db_from_channel(app.bot)
-
-
-def main() -> None:
-    threading.Thread(target=start_health_server, daemon=True).start()
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
-
-    photo_or_doc_img = filters.PHOTO | filters.Document.IMAGE
-    app.add_handler(CommandHandler("start", start_cmd))
-    app.add_handler(CommandHandler("admin", start_cmd))
-    app.add_handler(CommandHandler("tests", tests_cmd))
-    app.add_handler(CommandHandler("essay", essay_cmd))
-    app.add_handler(CallbackQueryHandler(on_callback))
-
-    app.add_handler(MessageHandler(filters.Chat(ADMIN_CHAT_ID) & photo_or_doc_img, admin_photo_handler))
-    app.add_handler(MessageHandler(photo_or_doc_img & ~filters.Chat(ADMIN_CHAT_ID), student_photo_essay_handler))
-    app.add_handler(MessageHandler(filters.VOICE & ~filters.Chat(ADMIN_CHAT_ID), handle_student_voice))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_admin_text))
-    app.run_polling(drop_pending_updates=True)
-
-
-if __name__ == "__main__":
-    main()
+    items = DB["tests"][sess
