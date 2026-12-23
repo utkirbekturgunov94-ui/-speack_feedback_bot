@@ -10,7 +10,14 @@ from pathlib import Path
 
 import edge_tts
 from google import genai
-from telegram import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    MenuButtonCommands,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -163,7 +170,7 @@ async def restore_db_from_channel(bot) -> None:
         loaded = json.loads(bytes(raw).decode("utf-8"))
         if isinstance(loaded, dict):
             DB["users"] = loaded.get("users") or {}
-            DB["tests"] = loaded.get("tests") or {"TEST_20": DEFAULT_TEST_20}
+            DB["tests"] = loaded.get("tests") if "tests" in loaded else {"TEST_20": DEFAULT_TEST_20}
             DB["test_images"] = loaded.get("test_images") or {}
             DB["essay_topics"] = loaded.get("essay_topics") or []
             DB["voice_cache"] = loaded.get("voice_cache") or {}
@@ -233,13 +240,21 @@ def teacher_menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("Speaking test rasmi", callback_data="adm:photo_menu"),
         ],
         [
-            InlineKeyboardButton("Insho mavzusi", callback_data="adm:essay_topic"),
+            InlineKeyboardButton("Insho mavzusi", callback_data="adm:essay_menu"),
             InlineKeyboardButton("Kelgan javoblar", callback_data="adm:submissions"),
         ],
         [
             InlineKeyboardButton("Testlar ro'yxati", callback_data="adm:list_tests"),
             InlineKeyboardButton("Statistika", callback_data="adm:stats"),
         ],
+    ])
+
+
+def essay_admin_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Yangi mavzu yuborish", callback_data="adm:essay_topic")],
+        [InlineKeyboardButton("Mavzularni o'chirish", callback_data="adm:del_topics")],
+        [InlineKeyboardButton("Orqaga", callback_data="adm:back_menu")],
     ])
 
 
@@ -305,6 +320,9 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def tests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     register_user(update)
+    if not DB["tests"]:
+        await update.message.reply_text("Hozircha faol Speaking testlar yo'q.")
+        return
     buttons = [
         [InlineKeyboardButton(tid, callback_data=f"start:{tid}")]
         for tid in sorted(DB["tests"].keys())
@@ -533,6 +551,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         rows = [[InlineKeyboardButton("Yangi test (rasm + caption)", callback_data="adm:new_test")]]
         for tid in sorted(DB["tests"].keys()):
             rows.append([InlineKeyboardButton(f"{tid} ga rasm", callback_data=f"pick_img:{tid}")])
+        rows.append([InlineKeyboardButton("Orqaga", callback_data="adm:back_menu")])
         await query.message.reply_text("Speaking test rasmini tanlang:", reply_markup=InlineKeyboardMarkup(rows))
         return
 
@@ -549,11 +568,39 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.message.reply_text(f"{tid} uchun rasm yuboring (Q4, Q7, Q8 da chiqadi).")
         return
 
+    if data == "adm:essay_menu":
+        await query.message.reply_text("Writing / Insho boshqaruvi:", reply_markup=essay_admin_keyboard())
+        return
+
     if data == "adm:essay_topic":
         context.user_data["admin_mode"] = "essay_topic"
         await query.message.reply_text(
             "Yangi insho mavzusini yozing.\nFormat: Mavzu nomi | Batafsil topshiriq"
         )
+        return
+
+    if data == "adm:del_topics":
+        topics = DB["essay_topics"]
+        if not topics:
+            await query.message.reply_text("O'chirish uchun insho mavzulari yo'q.", reply_markup=essay_admin_keyboard())
+            return
+        rows = [
+            [InlineKeyboardButton(f"O'chirish: {t['title'][:32]}", callback_data=f"del_topic:{t['id']}")]
+            for t in reversed(topics)
+        ]
+        rows.append([InlineKeyboardButton("Orqaga", callback_data="adm:essay_menu")])
+        await query.message.reply_text("Qaysi insho mavzusini o'chirasiz?", reply_markup=InlineKeyboardMarkup(rows))
+        return
+
+    if data.startswith("del_topic:"):
+        tid = data.split(":", 1)[1]
+        before = len(DB["essay_topics"])
+        DB["essay_topics"] = [t for t in DB["essay_topics"] if t["id"] != tid]
+        if len(DB["essay_topics"]) != before:
+            await sync_db_to_channel(context.bot)
+            await query.message.reply_text("Insho mavzusi o'chirildi.", reply_markup=essay_admin_keyboard())
+        else:
+            await query.message.reply_text("Mavzu topilmadi.", reply_markup=essay_admin_keyboard())
         return
 
     if data == "adm:submissions":
@@ -651,11 +698,43 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     if data == "adm:list_tests":
-        lines = [
-            f"- {tid} ({'rasm bor' if tid in DB['test_images'] else 'rasm yoq'})"
-            for tid in sorted(DB["tests"].keys())
-        ]
-        await query.message.reply_text("\n".join(lines) or "Testlar yo'q")
+        if not DB["tests"]:
+            await query.message.reply_text("Testlar yo'q", reply_markup=teacher_menu_keyboard())
+            return
+        rows = []
+        for tid in sorted(DB["tests"].keys()):
+            img_mark = "rasm bor" if tid in DB["test_images"] else "rasm yoq"
+            rows.append([
+                InlineKeyboardButton(f"{tid} ({img_mark})", callback_data=f"pick_img:{tid}"),
+                InlineKeyboardButton("O'chirish", callback_data=f"del_test:{tid}"),
+            ])
+        rows.append([InlineKeyboardButton("Orqaga", callback_data="adm:back_menu")])
+        await query.message.reply_text("Testlar ro'yxati (o'chirish uchun tugmani bosing):", reply_markup=InlineKeyboardMarkup(rows))
+        return
+
+    if data.startswith("del_test:"):
+        tid = data.split(":", 1)[1]
+        if tid not in DB["tests"]:
+            await query.message.reply_text("Test topilmadi.")
+            return
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(f"Ha, {tid} ni o'chir", callback_data=f"conf_del_test:{tid}"),
+                InlineKeyboardButton("Bekor qilish", callback_data="adm:list_tests"),
+            ]
+        ])
+        await query.message.reply_text(f"{tid} testini o'chirishni tasdiqlaysizmi?", reply_markup=kb)
+        return
+
+    if data.startswith("conf_del_test:"):
+        tid = data.split(":", 1)[1]
+        DB["tests"].pop(tid, None)
+        DB["test_images"].pop(tid, None)
+        prefix = f"{tid}_"
+        for k in [k for k in DB["voice_cache"] if k.startswith(prefix)]:
+            DB["voice_cache"].pop(k, None)
+        await sync_db_to_channel(context.bot)
+        await query.message.reply_text(f"{tid} o'chirildi.", reply_markup=teacher_menu_keyboard())
         return
 
     if data == "adm:stats":
@@ -664,6 +743,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"Statistika:\n"
             f"- A'zolar: {len(DB['users'])}\n"
             f"- Testlar: {len(DB['tests'])}\n"
+            f"- Insho mavzulari: {len(DB['essay_topics'])}\n"
             f"- Speaking sessiyalar: {len(DB['sessions'])}\n"
             f"- Esselar: {len(DB['essays'])} (tekshirilmagan: {pending_essays})"
         )
@@ -1021,6 +1101,16 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def post_init(app: Application) -> None:
     await restore_db_from_channel(app.bot)
+    try:
+        await app.bot.set_my_commands([
+            BotCommand("start", "Bosh menyu"),
+            BotCommand("tests", "Speaking testlar"),
+            BotCommand("essay", "Insho topshirish"),
+            BotCommand("admin", "O'qituvchi paneli"),
+        ])
+        await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except Exception as exc:
+        logger.warning("Menu button setup skipped: %s", exc)
 
 
 def main() -> None:
@@ -1045,3 +1135,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+a
