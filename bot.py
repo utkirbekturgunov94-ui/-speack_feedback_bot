@@ -283,9 +283,13 @@ async def prep_finished_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def advance_question_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    sid = context.job.data["sid"]
-    q_num = context.job.data["q_num"]
-    sess = DB["sessions"].get(sid)
-    if not sess or sess["status"] != "running" or sess["current_q"] != q_num:
-        return
-    items = DB["tests"][sess
+  sid = context.job.data["sid"]
+  q_num = context.job.data["q_num"]
+  sess = DB["sessions"].get(sid)
+  if not sess or sess["status"] != "running" or sess["current_q"] != q_num:
+    return
+  items = DB["tests"][sess["test_id"]]
+  if q_num < len(items):
+    await send_question(context, sid, q_num + 1)
+  else:
+    await finish_session(context, sid)
