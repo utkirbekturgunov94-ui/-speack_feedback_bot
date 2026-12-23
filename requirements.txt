@@ -1,2 +1,4 @@
-python-telegram-bot==21.10
-httpx
+python-telegram-bot[job-queue]==21.10
+httpx==0.28.1
+edge-tts>=6.1.9
+google-genai
