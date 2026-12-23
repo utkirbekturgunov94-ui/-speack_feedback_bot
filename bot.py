@@ -252,7 +252,8 @@ def speaking_feedback_keyboard(sid: str, q_num: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("5.5", callback_data=f"qfb:sp:{sid}:{q_num}:Band 5.5"),
         ],
         [
-            InlineKeyboardButton("Feedback yozish", callback_data=f"fb_sp:{sid}:{q_num}"),
+            InlineKeyboardButton("Feedback", callback_data=f"fb_sp:{sid}:{q_num}"),
+            InlineKeyboardButton("Audio FB", callback_data=f"afb_sp:{sid}:{q_num}"),
             InlineKeyboardButton("Qayta", callback_data=f"retry:sp:{sid}:{q_num}"),
         ],
     ])
@@ -267,7 +268,8 @@ def essay_feedback_keyboard(eid: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton("45/75", callback_data=f"qfb:es:{eid}:45/75 (Band 5.5)"),
         ],
         [
-            InlineKeyboardButton("Baho + Feedback", callback_data=f"fb_es:{eid}"),
+            InlineKeyboardButton("Baho+FB", callback_data=f"fb_es:{eid}"),
+            InlineKeyboardButton("Audio FB", callback_data=f"afb_es:{eid}"),
             InlineKeyboardButton("Qayta", callback_data=f"retry:es:{eid}"),
         ],
     ])
@@ -462,7 +464,7 @@ async def deliver_feedback(
     if not sess:
         return
     item = DB["tests"][sess["test_id"]][q_num - 1]
-    sess["feedbacks"][str(q_num)] = text
+    sess.setdefault("feedbacks", {})[str(q_num)] = text
     await sync_db_to_channel(context.bot)
     await context.bot.send_message(
         sess["student_id"],
@@ -471,11 +473,54 @@ async def deliver_feedback(
     await reply_target.reply_text(f"Yuborildi (#{ref_id}, Q{q_num}/8).")
 
 
+async def deliver_audio_feedback(
+    context: ContextTypes.DEFAULT_TYPE,
+    kind: str,
+    ref_id: str,
+    q_num: int,
+    voice_id: str,
+    reply_target,
+) -> None:
+    if kind == "essay":
+        essay = DB["essays"].get(ref_id)
+        if not essay:
+            return
+        essay["audio_feedback"] = voice_id
+        await sync_db_to_channel(context.bot)
+        await context.bot.send_voice(
+            chat_id=essay["student_id"],
+            voice=voice_id,
+            caption=f"Essay #{ref_id} audio tahlili\nMavzu: {essay['topic']}"[:1024],
+        )
+        await reply_target.reply_text(f"Essay #{ref_id} audio feedback yuborildi.")
+        return
+
+    sess = DB["sessions"].get(ref_id)
+    if not sess:
+        return
+    item = DB["tests"][sess["test_id"]][q_num - 1]
+    sess.setdefault("audio_feedbacks", {})[str(q_num)] = voice_id
+    await sync_db_to_channel(context.bot)
+    await context.bot.send_voice(
+        chat_id=sess["student_id"],
+        voice=voice_id,
+        caption=(
+            f"{sess['test_id']} Q{q_num}/8 ({item['part']}) audio tahlili\n"
+            f"Savol: {item['title']}"
+        )[:1024],
+    )
+    await reply_target.reply_text(f"Audio feedback yuborildi (#{ref_id}, Q{q_num}/8).")
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     register_user(update)
     query = update.callback_query
     await query.answer()
     data = query.data or ""
+
+    if data == "adm:back_menu":
+        await query.message.reply_text("O'qituvchi menyusi:", reply_markup=teacher_menu_keyboard())
+        return
 
     if data == "adm:broadcast":
         context.user_data["admin_mode"] = "broadcast"
@@ -512,13 +557,97 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     if data == "adm:submissions":
-        lines = []
-        for eid, e in list(DB["essays"].items())[-5:]:
-            st = "baholandi" if e.get("feedback") else "kutilmoqda"
-            lines.append(f"- Essay #{eid} - {e['topic'][:30]} ({st})")
-        for sid, s in list(DB["sessions"].items())[-5:]:
-            lines.append(f"- Speaking #{sid} - {s['student_name']} ({s['test_id']}, {len(s['answers'])}/8)")
-        await query.message.reply_text("Oxirgi javoblar:\n" + ("\n".join(lines) or "Hali javob yo'q"))
+        sp_count = sum(1 for s in DB["sessions"].values() if (s.get("answers") or {}))
+        es_count = len(DB["essays"])
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"Speaking javoblar ({sp_count})", callback_data="sub_sp")],
+            [InlineKeyboardButton(f"Insholar ({es_count})", callback_data="sub_es")],
+            [InlineKeyboardButton("Orqaga", callback_data="adm:back_menu")],
+        ])
+        await query.message.reply_text("Kelgan javoblar bo'limini tanlang:", reply_markup=kb)
+        return
+
+    if data == "sub_sp":
+        by_student: dict[str, tuple[str, dict]] = {}
+        for sid, s in DB["sessions"].items():
+            if not (s.get("answers") or {}):
+                continue
+            by_student[str(s["student_id"])] = (sid, s)
+        if not by_student:
+            await query.message.reply_text("Hali Speaking audio javoblar yo'q.")
+            return
+        rows = []
+        for _, (sid, s) in list(by_student.items())[-15:]:
+            ans_cnt = len(s.get("answers") or {})
+            fb_cnt = len(s.get("feedbacks") or {})
+            label = f"{s['student_name']} - {s['test_id']} ({ans_cnt}/8, FB:{fb_cnt})"
+            rows.append([InlineKeyboardButton(label[:60], callback_data=f"stu_sp:{sid}")])
+        rows.append([InlineKeyboardButton("Orqaga", callback_data="adm:submissions")])
+        await query.message.reply_text("Speaking javob yuborgan o'quvchilar:", reply_markup=InlineKeyboardMarkup(rows))
+        return
+
+    if data.startswith("stu_sp:"):
+        sid = data.split(":", 1)[1]
+        s = DB["sessions"].get(sid)
+        if not s:
+            await query.message.reply_text("Sessiya topilmadi.")
+            return
+        ans_map = s.get("answers") or {}
+        if not ans_map:
+            await query.message.reply_text("Bu o'quvchida audio javob yo'q.")
+            return
+        await query.message.reply_text(f"{s['student_name']} - {s['test_id']} (#{sid}):")
+        for q_str in sorted(ans_map.keys(), key=int):
+            q_num = int(q_str)
+            voice_id = ans_map[q_str].get("voice_file_id")
+            items = DB["tests"].get(s["test_id"], [])
+            q_title = items[q_num - 1]["title"] if 0 < q_num <= len(items) else f"Question {q_num}"
+            old_fb = (s.get("feedbacks") or {}).get(q_str)
+            fb_line = f"\nBaho/FB: {old_fb}" if old_fb else ""
+            caption = f"{s['student_name']} | {s['test_id']} Q{q_num}/8\nSavol: {q_title}{fb_line}"
+            if voice_id:
+                await context.bot.send_voice(
+                    chat_id=query.message.chat_id,
+                    voice=voice_id,
+                    caption=caption[:1024],
+                    reply_markup=speaking_feedback_keyboard(sid, q_num),
+                )
+        return
+
+    if data == "sub_es":
+        if not DB["essays"]:
+            await query.message.reply_text("Hali insho javoblari yo'q.")
+            return
+        rows = []
+        for eid, e in list(DB["essays"].items())[-15:]:
+            uid_str = str(e["student_id"])
+            uname = e.get("student_name") or DB["users"].get(uid_str, {}).get("name") or f"ID {uid_str}"
+            status = "OK" if e.get("feedback") else "NEW"
+            rows.append([InlineKeyboardButton(f"[{status}] {uname} - #{eid}"[:60], callback_data=f"stu_es:{eid}")])
+        rows.append([InlineKeyboardButton("Orqaga", callback_data="adm:submissions")])
+        await query.message.reply_text("Insho topshirgan o'quvchilar:", reply_markup=InlineKeyboardMarkup(rows))
+        return
+
+    if data.startswith("stu_es:"):
+        eid = data.split(":", 1)[1]
+        e = DB["essays"].get(eid)
+        if not e:
+            await query.message.reply_text("Insho topilmadi.")
+            return
+        uid_str = str(e["student_id"])
+        uname = e.get("student_name") or DB["users"].get(uid_str, {}).get("name") or f"ID {uid_str}"
+        fb_line = f"\nBaho/FB: {e['feedback']}" if e.get("feedback") else ""
+        caption = f"{uname} | Essay #{eid}\nMavzu: {e['topic']}{fb_line}"
+        photo_id = e.get("photo_file_id")
+        if photo_id:
+            await context.bot.send_photo(
+                chat_id=query.message.chat_id,
+                photo=photo_id,
+                caption=caption[:1024],
+                reply_markup=essay_feedback_keyboard(eid),
+            )
+        else:
+            await query.message.reply_text(caption, reply_markup=essay_feedback_keyboard(eid))
         return
 
     if data == "adm:list_tests":
@@ -579,6 +708,24 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
+    if data.startswith("afb_sp:"):
+        _, sid, q_str = data.split(":", 2)
+        context.user_data["pending_audio_fb"] = ("speaking", sid, int(q_str))
+        await query.message.reply_text(
+            f"#{sid} Q{q_str}/8 uchun mikrofon bosib audio feedback yuboring:",
+            reply_markup=ForceReply(selective=True),
+        )
+        return
+
+    if data.startswith("afb_es:"):
+        _, eid = data.split(":", 1)
+        context.user_data["pending_audio_fb"] = ("essay", eid, 0)
+        await query.message.reply_text(
+            f"Essay #{eid} uchun mikrofon bosib audio feedback yuboring:",
+            reply_markup=ForceReply(selective=True),
+        )
+        return
+
     if data.startswith("retry:"):
         _, kind, ref_id = data.split(":", 2)
         if kind == "es":
@@ -611,6 +758,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "current_q": 1,
             "answers": {},
             "feedbacks": {},
+            "audio_feedbacks": {},
         }
         context.user_data["active_session"] = sid
         await query.message.reply_text(f"{test_id} boshlandi (#{sid}). Savollar yuborilyapti...")
@@ -730,9 +878,12 @@ async def student_photo_essay_handler(update: Update, context: ContextTypes.DEFA
 
     DB["essays"][eid] = {
         "student_id": user.id,
+        "student_name": user.full_name or str(user.id),
+        "photo_file_id": tg_obj.file_id,
         "topic": topic,
         "admin_msg_id": admin_msg.message_id,
         "feedback": None,
+        "audio_feedback": None,
     }
     REPLY_MAP[admin_msg.message_id] = ("essay", eid, 0)
     context.user_data["awaiting_essay"] = False
@@ -779,6 +930,27 @@ async def handle_student_voice(update: Update, context: ContextTypes.DEFAULT_TYP
     REPLY_MAP[admin_msg.message_id] = ("speaking", sid, q_num)
     await sync_db_to_channel(context.bot)
     await update.message.reply_text(f"Q{q_num}/8 javob qabul qilindi.")
+
+
+async def handle_admin_voice_feedback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    register_user(update)
+    if not is_admin(update):
+        return
+    voice_obj = update.message.voice or update.message.audio
+    if not voice_obj:
+        return
+
+    pending = context.user_data.pop("pending_audio_fb", None)
+    if pending:
+        kind, ref_id, q_num = pending
+        await deliver_audio_feedback(context, kind, ref_id, q_num, voice_obj.file_id, update.message)
+        return
+
+    if update.message.reply_to_message:
+        target = REPLY_MAP.get(update.message.reply_to_message.message_id)
+        if target:
+            kind, ref_id, q_num = target
+            await deliver_audio_feedback(context, kind, ref_id, q_num, voice_obj.file_id, update.message)
 
 
 async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -863,6 +1035,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_callback))
 
     app.add_handler(MessageHandler(filters.Chat(ADMIN_CHAT_ID) & photo_or_doc_img, admin_photo_handler))
+    app.add_handler(MessageHandler(filters.Chat(ADMIN_CHAT_ID) & (filters.VOICE | filters.AUDIO), handle_admin_voice_feedback))
     app.add_handler(MessageHandler(photo_or_doc_img & ~filters.Chat(ADMIN_CHAT_ID), student_photo_essay_handler))
     app.add_handler(MessageHandler((filters.VOICE | filters.AUDIO) & ~filters.Chat(ADMIN_CHAT_ID), handle_student_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_admin_text))
