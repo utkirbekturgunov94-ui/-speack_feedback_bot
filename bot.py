@@ -56,7 +56,8 @@ DEFAULT_TEST_20 = [
 
 DB = {
     "tests": {"TEST_20": DEFAULT_TEST_20},
-    "voice_cache": {},
+    "test_images": {},   # test_id -> telegram photo file_id
+    "voice_cache": {},   # test_id_Q{n}_VOICE -> file_id
     "sessions": {},
     "essays": {},
 }
@@ -108,6 +109,7 @@ async def sync_db_to_channel(bot) -> None:
     payload = json.dumps(
         {
             "tests": DB["tests"],
+            "test_images": DB["test_images"],
             "voice_cache": DB["voice_cache"],
             "sessions": DB["sessions"],
             "essays": DB["essays"],
@@ -149,6 +151,7 @@ async def restore_db_from_channel(bot) -> None:
         loaded = json.loads(bytes(raw).decode("utf-8"))
         if isinstance(loaded, dict):
             DB["tests"] = loaded.get("tests") or {"TEST_20": DEFAULT_TEST_20}
+            DB["test_images"] = loaded.get("test_images") or {}
             DB["voice_cache"] = loaded.get("voice_cache") or {}
             DB["sessions"] = loaded.get("sessions") or {}
             DB["essays"] = loaded.get("essays") or {}
@@ -165,30 +168,23 @@ async def restore_db_from_channel(bot) -> None:
         logger.warning("Channel DB restore skipped: %s", exc)
 
 
-async def get_or_create_voice_id(bot, test_id: str, item: dict) -> str:
+async def send_question_voice(bot, chat_id: int, test_id: str, item: dict, caption: str) -> None:
     key = f"{test_id}_Q{item['q_num']}_{VOICE_NAME}"
-    if key in DB["voice_cache"]:
-        return DB["voice_cache"][key]
+    cached_id = DB["voice_cache"].get(key)
+    if cached_id:
+        try:
+            await bot.send_voice(chat_id=chat_id, voice=cached_id, caption=caption)
+            return
+        except Exception:
+            pass
 
     script = build_script(item)
     with tempfile.TemporaryDirectory() as tmpdir:
         mp3_path = os.path.join(tmpdir, f"{key}.mp3")
         await edge_tts.Communicate(script, VOICE_NAME).save(mp3_path)
-        target_chat = STORAGE_CHANNEL_ID if STORAGE_CHANNEL_ID else ADMIN_CHAT_ID
         with open(mp3_path, "rb") as audio:
-            sent = await bot.send_voice(
-                chat_id=target_chat,
-                voice=audio,
-                caption=key,
-                disable_notification=True,
-            )
-        file_id = sent.voice.file_id
-        DB["voice_cache"][key] = file_id
-        try:
-            await sync_db_to_channel(bot)
-        except Exception as exc:
-            logger.warning("sync_db_to_channel skipped: %s", exc)
-        return file_id
+            sent = await bot.send_voice(chat_id=chat_id, voice=audio, caption=caption)
+        DB["voice_cache"][key] = sent.voice.file_id
 
 
 async def extract_8_questions(photo_bytes: bytes) -> list[str]:
@@ -276,6 +272,18 @@ async def send_question(context: ContextTypes.DEFAULT_TYPE, sid: str, q_num: int
     item = items[q_num - 1]
     sess["current_q"] = q_num
 
+    # Part 1.2 (Q4-Q6), Part 2 (Q7), Part 3 (Q8) da test rasmini ko'rsatamiz
+    img_id = DB["test_images"].get(test_id)
+    if img_id and q_num >= 4:
+        try:
+            await context.bot.send_photo(
+                chat_id=sess["student_id"],
+                photo=img_id,
+                caption=f"{test_id} — {item['part']} (Savol {q_num}/8)",
+            )
+        except Exception as exc:
+            logger.warning("Photo send failed: %s", exc)
+
     caption = (
         f"{test_id} — Q{q_num}/8 ({item['part']})\n"
         f"Savol: {item['title']}\n"
@@ -283,8 +291,7 @@ async def send_question(context: ContextTypes.DEFAULT_TYPE, sid: str, q_num: int
         + (f" | Tayyorgarlik: {item['prep_sec']}s" if item["prep_sec"] else "")
     )
     try:
-        voice_id = await get_or_create_voice_id(context.bot, test_id, item)
-        await context.bot.send_voice(sess["student_id"], voice_id, caption=caption)
+        await send_question_voice(context.bot, sess["student_id"], test_id, item, caption)
     except Exception as exc:
         logger.warning("Voice fallback Q%s: %s", q_num, exc)
         await context.bot.send_message(
@@ -420,11 +427,29 @@ async def admin_photo_add_test(update: Update, context: ContextTypes.DEFAULT_TYP
     test_id = normalize_test_id(caption)
     await update.message.reply_text(f"{test_id} qabul qilindi, o‘qilyapti...")
     try:
-        tg_obj = update.message.photo[-1] if update.message.photo else update.message.document
-        if not tg_obj:
+        photo_file_id = None
+        if update.message.photo:
+            tg_obj = update.message.photo[-1]
+            photo_file_id = tg_obj.file_id
+        elif update.message.document:
+            tg_obj = update.message.document
+        else:
             return
+
         raw = bytes(await (await tg_obj.get_file()).download_as_bytearray())
         questions = await extract_8_questions(raw)
+
+        # Agar fayl bo'lsa, rasmni kanalga yuklab file_id olamiz
+        if not photo_file_id and STORAGE_CHANNEL_ID:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                p = Path(tmpdir) / "test.jpg"
+                p.write_bytes(raw)
+                with open(p, "rb") as f:
+                    sent = await context.bot.send_photo(chat_id=STORAGE_CHANNEL_ID, photo=f, disable_notification=True)
+                    photo_file_id = sent.photo[-1].file_id
+
+        if photo_file_id:
+            DB["test_images"][test_id] = photo_file_id
 
         items = []
         for i in range(8):
@@ -518,7 +543,10 @@ async def handle_student_voice(update: Update, context: ContextTypes.DEFAULT_TYP
     admin_msg = await context.bot.send_voice(
         chat_id=ADMIN_CHAT_ID,
         voice=voice_id,
-        caption=f"#{sid} | {sess['student_name']} | {sess['test_id']} Q{q_num}/8\n{item['title']}",
+        caption=(
+            f"#{sid} | {sess['student_name']} | {sess['test_id']} Q{q_num}/8 ({item['part']})\n"
+            f"Savol: {item['title']}"
+        ),
     )
     sess["answers"][str(q_num)] = {"voice_file_id": voice_id, "admin_msg_id": admin_msg.message_id}
     REPLY_MAP[admin_msg.message_id] = ("speaking", sid, q_num)
